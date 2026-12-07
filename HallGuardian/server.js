@@ -24,15 +24,18 @@ const __dirname = path.dirname(__filename);
 /* -------------------------------------------------------------------------- */
 const PORT = Number(process.env.PORT || 4000);
 const DB_FILE = process.env.DB_FILE || "hallguardian.db";
-const JWT_SECRET = process.env.JWT_SECRET || "dev-secret-change-this";
+const JWT_SECRET = process.env.JWT_SECRET;
 const JWT_EXPIRES_IN = process.env.JWT_EXPIRES_IN || "7d";
 const SALT_ROUNDS = Number(process.env.SALT_ROUNDS || 10);
 
-// ⚠️ Strongly recommended in production
-if (!process.env.JWT_SECRET) {
-  console.warn(
-    "⚠️ JWT_SECRET is not set. Using a dev default. Set JWT_SECRET in Render env vars!"
-  );
+// Fail before opening any database when signing credentials are unsafe.
+if (!JWT_SECRET || JWT_SECRET.length < 32 || /change.?me|dev-secret/i.test(JWT_SECRET)) {
+  throw new Error("JWT_SECRET must be an explicitly configured random secret of at least 32 characters");
+}
+
+if (Boolean(process.env.SUPER_ADMIN_EMAIL) !== Boolean(process.env.SUPER_ADMIN_PASSWORD) ||
+    (process.env.SUPER_ADMIN_PASSWORD && process.env.SUPER_ADMIN_PASSWORD.length < 16)) {
+  throw new Error("Bootstrap requires both email and a unique password of at least 16 characters");
 }
 
 /* -------------------------------------------------------------------------- */
@@ -79,8 +82,11 @@ function initializeSchema() {
  * This is idempotent — if the account already exists it does nothing.
  */
 async function seedSuperAdmin() {
-  const SUPER_EMAIL = process.env.SUPER_ADMIN_EMAIL || "team@hallguardian.com";
-  const SUPER_PASSWORD = process.env.SUPER_ADMIN_PASSWORD || "HallGuardian@2024!";
+  const SUPER_EMAIL = process.env.SUPER_ADMIN_EMAIL;
+  const SUPER_PASSWORD = process.env.SUPER_ADMIN_PASSWORD;
+
+  if (!SUPER_EMAIL || !SUPER_PASSWORD) return;
+
 
   try {
     // Check if already seeded
@@ -103,7 +109,6 @@ async function seedSuperAdmin() {
     );
 
     console.log(`🔐 Super admin seeded → ${SUPER_EMAIL}`);
-    console.log(`   Password: ${SUPER_PASSWORD}  ← change this in .env (SUPER_ADMIN_PASSWORD)`);
   } catch (err) {
     console.error("❌ Failed to seed super admin:", err.message);
   }
@@ -234,7 +239,7 @@ if (process.env.NODE_ENV !== "production") {
 /* Auth middleware                                                            */
 /* -------------------------------------------------------------------------- */
 function authRequired(roles = []) {
-  return (req, res, next) => {
+  return async (req, res, next) => {
     const header = req.headers.authorization || "";
     const [type, token] = header.split(" ");
 
@@ -243,13 +248,35 @@ function authRequired(roles = []) {
     }
 
     try {
-      const payload = jwt.verify(token, JWT_SECRET);
+      const payload = jwt.verify(token, JWT_SECRET, { algorithms: ["HS256"] });
+      const account = await get("SELECT id, role, school_id, is_active FROM users WHERE id = ?", [payload.userId]);
+      if (!account || !account.is_active) return res.status(401).json({ error: "Inactive or unknown account" });
+      // Authorization uses current database values, never stale token role/tenant claims.
+      payload.role = account.role;
+      payload.schoolId = account.school_id;
       // SUPER_ADMIN bypasses all role restrictions
       const isSuperAdmin = payload.role === "SUPER_ADMIN";
       if (roles.length && !isSuperAdmin && !roles.includes(payload.role)) {
         return res.status(403).json({ error: "Forbidden" });
       }
       req.user = payload; // { userId, role, schoolId }
+      // Resolve every current API resource to its owning tenant before executing a handler.
+      if (!isSuperAdmin) {
+        if (!payload.schoolId) return res.status(403).json({ error: "School membership required" });
+        const requestedSchools = [req.body?.schoolId, req.query.schoolId];
+        if (req.route.path.startsWith("/api/schools/")) requestedSchools.push(req.params.id);
+        if (requestedSchools.some(id => id != null && String(id) !== String(payload.schoolId))) {
+          return res.status(403).json({ error: "School access denied" });
+        }
+        const table = req.route.path.startsWith("/api/students/") ? "students"
+          : req.route.path.startsWith("/api/locations/") ? "locations" : null;
+        if (table && req.params.id) {
+          const resource = await get(`SELECT school_id FROM ${table} WHERE id = ?`, [req.params.id]);
+          if (!resource || resource.school_id !== payload.schoolId) {
+            return res.status(404).json({ error: "Resource not found" });
+          }
+        }
+      }
       next();
     } catch {
       return res.status(401).json({ error: "Invalid or expired token" });
@@ -262,7 +289,7 @@ function authRequired(roles = []) {
 /* -------------------------------------------------------------------------- */
 
 // Register (create initial admin/teacher users)
-app.post("/api/auth/register", async (req, res) => {
+app.post("/api/auth/register", authRequired(["SUPER_ADMIN"]), async (req, res) => {
   try {
     const { email, password, role, schoolId, fullName } = req.body;
 
@@ -272,6 +299,11 @@ app.post("/api/auth/register", async (req, res) => {
         .json({ error: "email, password, and role are required" });
     }
 
+    if (!["SCHOOL_ADMIN", "TEACHER", "STAFF"].includes(role) ||
+        !Number.isInteger(schoolId) || schoolId < 1 || typeof email !== "string" ||
+        typeof password !== "string" || password.length < 12) {
+      return res.status(400).json({ error: "Valid school, supported role, email and password (12+ characters) required" });
+    }
     const existing = await get("SELECT id FROM users WHERE email = ?", [email]);
     if (existing) {
       return res.status(400).json({ error: "Email already in use" });
@@ -305,7 +337,7 @@ app.post("/api/auth/login", async (req, res) => {
     }
 
     const user = await get("SELECT * FROM users WHERE email = ?", [email]);
-    if (!user) return res.status(401).json({ error: "Invalid email or password" });
+    if (!user || !user.is_active) return res.status(401).json({ error: "Invalid email or password" });
 
     const match = await bcrypt.compare(password, user.password_hash);
     if (!match) return res.status(401).json({ error: "Invalid email or password" });
@@ -336,7 +368,7 @@ app.post("/api/auth/login", async (req, res) => {
 /* -------------------------------------------------------------------------- */
 /* Admin: Students CRUD                                                       */
 /* -------------------------------------------------------------------------- */
-app.get("/api/students", authRequired(["ADMIN"]), async (req, res) => {
+app.get("/api/students", authRequired(["SCHOOL_ADMIN"]), async (req, res) => {
   try {
     const schoolId = req.user.schoolId || req.query.schoolId;
     if (!schoolId) return res.status(400).json({ error: "schoolId is required" });
@@ -349,7 +381,7 @@ app.get("/api/students", authRequired(["ADMIN"]), async (req, res) => {
   }
 });
 
-app.post("/api/students", authRequired(["ADMIN"]), async (req, res) => {
+app.post("/api/students", authRequired(["SCHOOL_ADMIN"]), async (req, res) => {
   try {
     const { schoolId, school_id_no, full_name, grade, qr_value, card_uid } = req.body;
 
@@ -373,7 +405,7 @@ app.post("/api/students", authRequired(["ADMIN"]), async (req, res) => {
   }
 });
 
-app.put("/api/students/:id", authRequired(["ADMIN"]), async (req, res) => {
+app.put("/api/students/:id", authRequired(["SCHOOL_ADMIN"]), async (req, res) => {
   try {
     const id = req.params.id;
     const { full_name, grade, qr_value, card_uid } = req.body;
@@ -396,7 +428,7 @@ app.put("/api/students/:id", authRequired(["ADMIN"]), async (req, res) => {
   }
 });
 
-app.delete("/api/students/:id", authRequired(["ADMIN"]), async (req, res) => {
+app.delete("/api/students/:id", authRequired(["SCHOOL_ADMIN"]), async (req, res) => {
   try {
     const id = req.params.id;
     await run("DELETE FROM students WHERE id = ?", [id]);
@@ -410,7 +442,7 @@ app.delete("/api/students/:id", authRequired(["ADMIN"]), async (req, res) => {
 /* -------------------------------------------------------------------------- */
 /* Admin: Locations CRUD                                                      */
 /* -------------------------------------------------------------------------- */
-app.get("/api/locations", authRequired(["ADMIN"]), async (req, res) => {
+app.get("/api/locations", authRequired(["SCHOOL_ADMIN"]), async (req, res) => {
   try {
     const schoolId = req.user.schoolId || req.query.schoolId;
     if (!schoolId) return res.status(400).json({ error: "schoolId is required" });
@@ -423,7 +455,7 @@ app.get("/api/locations", authRequired(["ADMIN"]), async (req, res) => {
   }
 });
 
-app.post("/api/locations", authRequired(["ADMIN"]), async (req, res) => {
+app.post("/api/locations", authRequired(["SCHOOL_ADMIN"]), async (req, res) => {
   try {
     const { schoolId, name, code, type } = req.body;
 
@@ -482,7 +514,7 @@ async function getNextDirection(studentId) {
 /* -------------------------------------------------------------------------- */
 /* Scan: QR + NFC                                                             */
 /* -------------------------------------------------------------------------- */
-app.post("/api/scan/qr", authRequired(["ADMIN", "TEACHER"]), async (req, res) => {
+app.post("/api/scan/qr", authRequired(["SCHOOL_ADMIN", "TEACHER"]), async (req, res) => {
   try {
     const { qrValue, locationCode, schoolId, deviceLabel } = req.body;
 
@@ -522,7 +554,7 @@ app.post("/api/scan/qr", authRequired(["ADMIN", "TEACHER"]), async (req, res) =>
   }
 });
 
-app.post("/api/scan/nfc", authRequired(["ADMIN", "TEACHER"]), async (req, res) => {
+app.post("/api/scan/nfc", authRequired(["SCHOOL_ADMIN", "TEACHER"]), async (req, res) => {
   try {
     const { cardUid, locationCode, schoolId, deviceLabel } = req.body;
 
@@ -567,7 +599,7 @@ app.post("/api/scan/nfc", authRequired(["ADMIN", "TEACHER"]), async (req, res) =
 /* -------------------------------------------------------------------------- */
 app.get(
   "/api/students/:id/current-location",
-  authRequired(["ADMIN", "TEACHER"]),
+  authRequired(["SCHOOL_ADMIN", "TEACHER"]),
   async (req, res) => {
     try {
       const studentId = req.params.id;
@@ -612,7 +644,7 @@ app.get(
 /* -------------------------------------------------------------------------- */
 app.get(
   "/api/locations/:id/occupants",
-  authRequired(["ADMIN", "TEACHER"]),
+  authRequired(["SCHOOL_ADMIN", "TEACHER"]),
   async (req, res) => {
     try {
       const locationId = req.params.id;
@@ -654,7 +686,7 @@ app.get(
 /* -------------------------------------------------------------------------- */
 app.get(
   "/api/schools/:id/current-out",
-  authRequired(["ADMIN", "TEACHER"]),
+  authRequired(["SCHOOL_ADMIN", "TEACHER"]),
   async (req, res) => {
     try {
       const schoolId = req.params.id;
@@ -708,7 +740,7 @@ app.get(
  */
 app.get(
   "/api/schools/:id/pass-history",
-  authRequired(["ADMIN", "TEACHER"]),
+  authRequired(["SCHOOL_ADMIN", "TEACHER"]),
   async (req, res) => {
     try {
       const schoolId = req.params.id;
@@ -782,7 +814,7 @@ app.get(
  */
 app.get(
   "/api/students/:id/pass-history",
-  authRequired(["ADMIN", "TEACHER"]),
+  authRequired(["SCHOOL_ADMIN", "TEACHER"]),
   async (req, res) => {
     try {
       const studentId = req.params.id;
@@ -840,7 +872,7 @@ app.get(
  */
 app.get(
   "/api/schools/:id/roster",
-  authRequired(["ADMIN", "TEACHER"]),
+  authRequired(["SCHOOL_ADMIN", "TEACHER"]),
   async (req, res) => {
     try {
       const schoolId = req.params.id;
@@ -915,7 +947,7 @@ app.get(
  */
 app.post(
   "/api/students/:id/recall",
-  authRequired(["ADMIN", "TEACHER"]),
+  authRequired(["SCHOOL_ADMIN", "TEACHER"]),
   async (req, res) => {
     try {
       const studentId = req.params.id;

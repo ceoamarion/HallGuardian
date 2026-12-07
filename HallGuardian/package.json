@@ -6,7 +6,8 @@
   "type": "module",
   "scripts": {
     "start": "node server.js",
-    "dev": "node server.js"
+    "dev": "node server.js",
+    "test:security": "node --test test/authorization.test.js"
   },
   "engines": {
     "node": ">=18"

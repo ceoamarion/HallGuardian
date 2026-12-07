@@ -36,12 +36,16 @@ jobs:
       - name: Install backend deps
         run: cd HallGuardian && npm ci
 
+      - name: Isolated authorization regressions
+        run: cd HallGuardian && node --test test/authorization.test.js
+
       - name: Start backend server
         run: |
           cd HallGuardian
           PORT=4000 \
-          JWT_SECRET=ci-test-secret-do-not-use-in-prod \
+          JWT_SECRET=ci-only-signing-secret-never-use-in-production-123 \
           DB_FILE=/tmp/hg_ci_test.db \
+          SUPER_ADMIN_EMAIL=team@hallguardian.com \
           SUPER_ADMIN_PASSWORD=HallGuardian@2024! \
           NODE_ENV=test \
           node server.js &

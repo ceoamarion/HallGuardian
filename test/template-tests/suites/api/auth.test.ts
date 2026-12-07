@@ -13,7 +13,9 @@ const API = process.env.VITE_API_URL ?? "http://localhost:4000";
 
 // Use a unique email per test-run so repeated runs don't fail on "already in use"
 const TEST_EMAIL = `testuser_${Date.now()}@hallguardian-test.com`;
-const TEST_PASSWORD = "TestPass1!";
+const TEST_PASSWORD = "Synthetic-TestPass1!";
+let ownerToken: string;
+let schoolId: number;
 const TEST_NAME = "Test User";
 
 let authToken: string;
@@ -24,8 +26,8 @@ let authToken: string;
 async function register(email: string, password: string, role = "SCHOOL_ADMIN") {
     return fetch(`${API}/api/auth/register`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ email, password, role, fullName: TEST_NAME }),
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${ownerToken}` },
+        body: JSON.stringify({ email, password, role, fullName: TEST_NAME, schoolId }),
     });
 }
 
@@ -43,6 +45,10 @@ async function login(email: string, password: string) {
 beforeAll(async () => {
     try {
         await fetch(`${API}/api/health`);
+        const owner = await login("team@hallguardian.com", "HallGuardian@2024!");
+        ownerToken = (await owner.json()).token;
+        const school = await fetch(`${API}/api/test/school`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name: "Synthetic Auth Test", short_code: `AUTH${Date.now()}` }) });
+        schoolId = (await school.json()).school.id;
     } catch {
         throw new Error(
             `Backend unreachable at ${API}. Start it with: cd HallGuardian && node server.js`,
@@ -75,7 +81,7 @@ describe("POST /api/auth/register", () => {
     it("rejects registration when required fields are missing", async () => {
         const res = await fetch(`${API}/api/auth/register`, {
             method: "POST",
-            headers: { "Content-Type": "application/json" },
+            headers: { "Content-Type": "application/json", Authorization: `Bearer ${ownerToken}` },
             body: JSON.stringify({ email: "nopass@test.com" }), // missing password & role
         });
         expect(res.status).toBe(400);
